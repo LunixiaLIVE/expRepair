@@ -8,6 +8,7 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.CommandDispatcher;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.CommandPermissionLevels;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.core.Holder;
@@ -240,7 +241,7 @@ public class Exprepair {
 
                     // Admin: per-player
                     .then(Commands.literal("admin")
-                        .requires(src -> src.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER))
+                        .requires(Commands.hasPermission(CommandPermissionLevels.LEVEL_GAMEMASTERS))
                         .then(Commands.argument("target", EntityArgument.player())
                             .executes(ctx -> adminStatus(ctx.getSource(),
                                 EntityArgument.getPlayer(ctx, "target")))
