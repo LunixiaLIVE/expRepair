@@ -3,7 +3,7 @@ package net.lunix.exprepair;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
-import com.mojang.brigadier.arguments.IntegerArgumentType;
+import net.minecraft.commands.arguments.IntegerArgument;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.CommandDispatcher;
 import net.minecraft.ChatFormatting;
@@ -230,9 +230,9 @@ public class Exprepair {
                     )
                     .then(Commands.literal("threshold")
                         .executes(ctx -> showThreshold(ctx.getSource()))
-                        .then(Commands.argument("levels", IntegerArgumentType.integer(0))
+                        .then(Commands.argument("levels", IntegerArgument.integer(0))
                             .executes(ctx -> setThreshold(ctx.getSource(),
-                                IntegerArgumentType.getInteger(ctx, "levels"))))
+                                IntegerArgument.getInteger(ctx, "levels"))))
                     )
                     .then(Commands.literal("loginmessage")
                         .executes(ctx -> toggleLoginMessage(ctx.getSource()))
@@ -264,10 +264,10 @@ public class Exprepair {
                                         EntityArgument.getPlayer(ctx, "target"), false)))
                             )
                             .then(Commands.literal("threshold")
-                                .then(Commands.argument("levels", IntegerArgumentType.integer(0))
+                                .then(Commands.argument("levels", IntegerArgument.integer(0))
                                     .executes(ctx -> adminSetThreshold(ctx.getSource(),
                                         EntityArgument.getPlayer(ctx, "target"),
-                                        IntegerArgumentType.getInteger(ctx, "levels"))))
+                                        IntegerArgument.getInteger(ctx, "levels"))))
                             )
                         )
 
@@ -311,15 +311,15 @@ public class Exprepair {
                         )
                         .then(Commands.literal("threshold")
                             .executes(ctx -> showAdminThreshold(ctx.getSource()))
-                            .then(Commands.argument("levels", IntegerArgumentType.integer(0))
+                            .then(Commands.argument("levels", IntegerArgument.integer(0))
                                 .executes(ctx -> setDefaultThreshold(ctx.getSource(),
-                                    IntegerArgumentType.getInteger(ctx, "levels"))))
+                                    IntegerArgument.getInteger(ctx, "levels"))))
                         )
                         .then(Commands.literal("maxXpPerRepair")
                             .executes(ctx -> showAdminMaxXp(ctx.getSource()))
-                            .then(Commands.argument("xp", IntegerArgumentType.integer(1))
+                            .then(Commands.argument("xp", IntegerArgument.integer(1))
                                 .executes(ctx -> setDefaultMaxXp(ctx.getSource(),
-                                    IntegerArgumentType.getInteger(ctx, "xp"))))
+                                    IntegerArgument.getInteger(ctx, "xp"))))
                         )
 
                         // Admin: reload
