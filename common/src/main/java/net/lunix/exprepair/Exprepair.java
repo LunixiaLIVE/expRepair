@@ -28,6 +28,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.GameType;
+import net.lunix.exprepair.api.ExpRepairApi;
 import net.minecraft.world.level.Level;
 
 import java.io.Reader;
@@ -36,6 +37,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.UUID;
 import java.util.function.Predicate;
 
@@ -53,8 +55,12 @@ public class Exprepair {
     static boolean allowPassive     = true;
     static boolean allowManual      = true;
 
-    // Inter-mod suppression hooks — other mods can register predicates to prevent repair for specific players
-    public static final List<Predicate<ServerPlayer>> REPAIR_SUPPRESSION_HOOKS = new ArrayList<>();
+    /**
+     * Old way for other mods to block repair. Still honored so mods built against it keep working.
+     * @deprecated use {@link net.lunix.exprepair.api.ExpRepairApi#registerBlocker}
+     */
+    @Deprecated
+    public static final List<Predicate<ServerPlayer>> REPAIR_SUPPRESSION_HOOKS = new CopyOnWriteArrayList<>();
 
     // Platform-provided values (set by the loader entrypoint via setup())
     private static Path configDir;
@@ -102,8 +108,14 @@ public class Exprepair {
         if (!isEligible(serverPlayer)) return InteractionResult.PASS;
         if (!player.isShiftKeyDown() || stack.isEmpty() || !stack.isDamaged()) return InteractionResult.PASS;
         if (!allowManual || !PlayerDataStore.isManualPermanent(serverPlayer.getUUID())) return InteractionResult.PASS;
-        if (REPAIR_SUPPRESSION_HOOKS.stream().anyMatch(hook -> hook.test(serverPlayer))) return InteractionResult.PASS;
         if (mendingEntry == null || stack.getEnchantments().getLevel(mendingEntry) == 0) return InteractionResult.PASS;
+        ExpRepairApi.Blocker blocker = ExpRepairApi.firstBlocker(serverPlayer);
+        if (blocker != null) {
+            Component reason = blocker.reason(serverPlayer);
+            if (reason != null) player.sendOverlayMessage(reason);
+            return InteractionResult.PASS;
+        }
+        if (legacyHookBlocks(serverPlayer)) return InteractionResult.PASS;
 
         int availableXp = Math.min(maxXpPerRepair, getTotalXp(player));
         if (availableXp <= 0) {
@@ -133,9 +145,21 @@ public class Exprepair {
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             if (!isEligible(player)) continue;
             if (!allowPassive || !PlayerDataStore.isPassivePermanent(player.getUUID())) continue;
-            if (REPAIR_SUPPRESSION_HOOKS.stream().anyMatch(hook -> hook.test(player))) continue;
+            if (ExpRepairApi.isBlocked(player) || legacyHookBlocks(player)) continue;
             repairEquippedItems(player);
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static boolean legacyHookBlocks(ServerPlayer player) {
+        for (Predicate<ServerPlayer> hook : REPAIR_SUPPRESSION_HOOKS) {
+            try {
+                if (hook.test(player)) return true;
+            } catch (RuntimeException ignored) {
+                // a broken third-party hook must not stop repair for everyone
+            }
+        }
+        return false;
     }
 
     private static void repairEquippedItems(ServerPlayer player) {
