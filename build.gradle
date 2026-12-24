@@ -1,7 +1,7 @@
 plugins {
     id "base"
     id "architectury-plugin" version "3.5-SNAPSHOT"
-    id "dev.architectury.loom-no-remap" version "1.17.487" apply false
+    id "dev.architectury.loom-no-remap" version "1.17.495" apply false
     id "io.github.goooler.shadow" version "8.1.8" apply false
 }
 
