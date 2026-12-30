@@ -8,12 +8,12 @@ plugins {
 group = maven_group
 version = mod_version
 
-tasks.register("universalJar", Jar) {
+tasks.register("multiJar", Jar) {
     group = "build"
-    description = "Produces a universal JAR containing both Fabric and NeoForge"
+    description = "Builds the multi jar that runs on both Fabric and NeoForge"
     dependsOn ":fabric:shadowJar", ":neoforge:shadowJar"
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
-    outputs.upToDateWhen { false }  // doFirst inputs are untracked; always regenerate so the universal never goes stale
+    outputs.upToDateWhen { false }  // doFirst inputs are untracked; always rebuild so the jar never goes stale
     archiveFileName = "${archives_base_name}-${mod_version}_MC-${mc_label}-multi.jar"
     destinationDirectory = layout.buildDirectory.dir("libs")
     doFirst {
@@ -22,7 +22,7 @@ tasks.register("universalJar", Jar) {
     }
 }
 
-tasks.named("build") { dependsOn "universalJar" }
+tasks.named("build") { dependsOn "multiJar" }
 
 subprojects {
     apply plugin: "java"

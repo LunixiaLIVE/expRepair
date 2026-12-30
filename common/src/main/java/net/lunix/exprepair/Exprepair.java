@@ -3,14 +3,14 @@ package net.lunix.exprepair;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
-import net.minecraft.commands.arguments.IntegerArgument;
-import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.minecraft.ChatFormatting;
-import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.CommandPermissionLevels;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
+import net.minecraft.commands.arguments.IntegerArgument;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.ClickEvent;
@@ -23,50 +23,41 @@ import net.minecraft.server.permissions.Permissions;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.GameType;
-import net.lunix.exprepair.api.ExpRepairApi;
 import net.minecraft.world.level.Level;
 
 import java.io.Reader;
-import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.UUID;
-import java.util.function.Predicate;
 
 public class Exprepair {
 
     public static final String MOD_ID = "exprepair";
 
-    // --- Server defaults (loaded from config; fallback values used by PlayerDataStore) ---
+    // Server defaults from config/exprepair.json; players with no saved settings use these
     static boolean defaultPassive   = false;
     static boolean defaultManual    = false;
     static int     defaultThreshold = 0;
     static int     maxXpPerRepair   = 8;
 
-    // --- Server-wide allow flags; if false, players cannot enable that mode ---
+    // Server-wide switches; when off, no player can use that mode
     static boolean allowPassive     = true;
     static boolean allowManual      = true;
 
-    /**
-     * Old way for other mods to block repair. Still honored so mods built against it keep working.
-     * @deprecated use {@link net.lunix.exprepair.api.ExpRepairApi#registerBlocker}
-     */
-    @Deprecated
-    public static final List<Predicate<ServerPlayer>> REPAIR_SUPPRESSION_HOOKS = new CopyOnWriteArrayList<>();
-
-    // Platform-provided values (set by the loader entrypoint via setup())
+    // Set by the loader entrypoint through setup()
     private static Path configDir;
     private static String modVersion = "unknown";
 
-    private static Holder<Enchantment> mendingEntry = null;
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+    private static Holder<Enchantment> mendingEntry = null;   // looked up when the server starts
 
     private static final EquipmentSlot[] SLOTS = {
         EquipmentSlot.MAINHAND, EquipmentSlot.OFFHAND,
@@ -89,7 +80,11 @@ public class Exprepair {
         PlayerDataStore.load();
         mendingEntry = server.registryAccess()
             .lookupOrThrow(Registries.ENCHANTMENT)
-            .getOrThrow(Enchantments.MENDING);
+            .get(Enchantments.MENDING)
+            .orElse(null);
+        if (mendingEntry == null) {
+            RepairBlockers.LOGGER.warn("[expRepair] Mending is not registered (removed by a mod or datapack); repair is off.");
+        }
     }
 
     public static void onServerStopped() {
@@ -100,40 +95,39 @@ public class Exprepair {
     // Manual repair
     // =========================================================================
 
+    // Sneak + sprint + right-click. Nobody holds sneak and sprint together in normal play, so
+    // shields, bows and other items keep their own sneak + right-click.
     public static InteractionResult onUseItem(Player player, Level world, InteractionHand hand) {
-        ItemStack stack = player.getItemInHand(hand);
-        if (world.isClientSide()) return InteractionResult.PASS;
+        if (world.isClientSide() || !(player instanceof ServerPlayer serverPlayer)) return InteractionResult.PASS;
+        Input keys = serverPlayer.getLastClientInput();
+        if (!keys.shift() || !keys.sprint()) return InteractionResult.PASS;
 
-        ServerPlayer serverPlayer = (ServerPlayer) player;
-        if (!isEligible(serverPlayer)) return InteractionResult.PASS;
-        if (!player.isShiftKeyDown() || stack.isEmpty() || !stack.isDamaged()) return InteractionResult.PASS;
+        ItemStack stack = player.getItemInHand(hand);
+        if (!isEligible(serverPlayer) || !canMend(stack)) return InteractionResult.PASS;
         if (!allowManual || !PlayerDataStore.isManualPermanent(serverPlayer.getUUID())) return InteractionResult.PASS;
-        if (mendingEntry == null || stack.getEnchantments().getLevel(mendingEntry) == 0) return InteractionResult.PASS;
-        ExpRepairApi.Blocker blocker = ExpRepairApi.firstBlocker(serverPlayer);
+        RepairBlockers.Blocker blocker = RepairBlockers.first(serverPlayer);
         if (blocker != null) {
             Component reason = blocker.reason(serverPlayer);
             if (reason != null) player.sendOverlayMessage(reason);
             return InteractionResult.PASS;
         }
-        if (legacyHookBlocks(serverPlayer)) return InteractionResult.PASS;
 
-        int availableXp = Math.min(maxXpPerRepair, getTotalXp(player));
+        int availableXp = (int) Math.min(maxXpPerRepair, getTotalXp(player));
         if (availableXp <= 0) {
+            // PASS, so the item still does its normal right-click
             player.sendOverlayMessage(Component.literal("Not enough XP to repair.").withStyle(ChatFormatting.RED));
-            return InteractionResult.FAIL;
+            return InteractionResult.PASS;
         }
 
-        int damage   = stack.getDamageValue();
-        int xpNeeded = (damage + 1) / 2;
-        int xpToUse  = Math.min(availableXp, xpNeeded);
-        stack.setDamageValue(Math.max(0, damage - xpToUse * 2));
-        drainXp(player, xpToUse);
+        int xpToUse = repair(stack, availableXp);
+        drainXp(serverPlayer, xpToUse);
 
         String msg = stack.getDamageValue() == 0
             ? "Item fully repaired."
             : "Partially repaired (" + (xpToUse * 2) + " durability).";
         player.sendOverlayMessage(Component.literal(msg).withStyle(ChatFormatting.GREEN));
-        return InteractionResult.SUCCESS;
+        // SUCCESS_SERVER: the server plays the arm swing, so it shows without the mod on the client
+        return InteractionResult.SUCCESS_SERVER;
     }
 
     // =========================================================================
@@ -141,47 +135,49 @@ public class Exprepair {
     // =========================================================================
 
     public static void onServerTick(MinecraftServer server) {
-        if (server.getTickCount() % 20 != 0 || mendingEntry == null) return;
+        if (!allowPassive || mendingEntry == null || server.getTickCount() % 20 != 0) return;
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            if (!isEligible(player)) continue;
-            if (!allowPassive || !PlayerDataStore.isPassivePermanent(player.getUUID())) continue;
-            if (ExpRepairApi.isBlocked(player) || legacyHookBlocks(player)) continue;
+            if (!isEligible(player) || !PlayerDataStore.isPassivePermanent(player.getUUID())) continue;
             repairEquippedItems(player);
         }
     }
 
-    @SuppressWarnings("deprecation")
-    private static boolean legacyHookBlocks(ServerPlayer player) {
-        for (Predicate<ServerPlayer> hook : REPAIR_SUPPRESSION_HOOKS) {
-            try {
-                if (hook.test(player)) return true;
-            } catch (RuntimeException ignored) {
-                // a broken third-party hook must not stop repair for everyone
-            }
-        }
-        return false;
-    }
-
     private static void repairEquippedItems(ServerPlayer player) {
-        int threshold   = PlayerDataStore.getPassiveThreshold(player.getUUID());
-        int reservedXp  = getXpToReachLevel(threshold);
-        int availableXp = Math.min(maxXpPerRepair, Math.max(0, getTotalXp(player) - reservedXp));
+        // Cheap checks first; other mods' blockers only run when there is something to repair
+        boolean anyToRepair = false;
+        for (EquipmentSlot slot : SLOTS) {
+            if (canMend(player.getItemBySlot(slot))) { anyToRepair = true; break; }
+        }
+        if (!anyToRepair) return;
+
+        long reservedXp = getXpToReachLevel(PlayerDataStore.getPassiveThreshold(player.getUUID()));
+        int availableXp = (int) Math.min(maxXpPerRepair, Math.max(0, getTotalXp(player) - reservedXp));
         if (availableXp <= 0) return;
+        if (RepairBlockers.first(player) != null) return;
 
         int xpUsed = 0;
         for (EquipmentSlot slot : SLOTS) {
             ItemStack stack = player.getItemBySlot(slot);
-            if (stack.isEmpty() || !stack.isDamaged()) continue;
-            if (stack.getEnchantments().getLevel(mendingEntry) == 0) continue;
+            if (!canMend(stack)) continue;
             int remainingXp = availableXp - xpUsed;
             if (remainingXp <= 0) break;
-            int damage   = stack.getDamageValue();
-            int xpNeeded = (damage + 1) / 2;
-            int xpToUse  = Math.min(remainingXp, xpNeeded);
-            stack.setDamageValue(Math.max(0, damage - xpToUse * 2));
-            xpUsed += xpToUse;
+            xpUsed += repair(stack, remainingXp);
         }
         if (xpUsed > 0) drainXp(player, xpUsed);
+    }
+
+    /** Damaged and has Mending. */
+    private static boolean canMend(ItemStack stack) {
+        return mendingEntry != null && !stack.isEmpty() && stack.isDamaged()
+            && stack.getEnchantments().getLevel(mendingEntry) > 0;
+    }
+
+    /** Repairs up to maxXp worth of damage, 2 durability per XP like vanilla Mending. Returns the XP used. */
+    private static int repair(ItemStack stack, int maxXp) {
+        int damage  = stack.getDamageValue();
+        int xpToUse = Math.min(maxXp, (damage + 1) / 2);
+        stack.setDamageValue(Math.max(0, damage - xpToUse * 2));
+        return xpToUse;
     }
 
     // =========================================================================
@@ -202,8 +198,7 @@ public class Exprepair {
             ? statusLabel(passivePerm).append(Component.literal("  "))
                 .append(suggestButton("configure", "/exprepair passive",
                     "Toggle passive repair on/off"))
-            : Component.literal("DISABLED").withStyle(ChatFormatting.DARK_GRAY)
-                .append(Component.literal(" (admin)").withStyle(ChatFormatting.GRAY));
+            : disabledLabel(" (admin)");
         player.sendSystemMessage(
             Component.literal("  Passive repair: ").withStyle(ChatFormatting.GRAY).append(passiveStatus));
 
@@ -211,17 +206,14 @@ public class Exprepair {
             ? statusLabel(manualPerm).append(Component.literal("  "))
                 .append(suggestButton("configure", "/exprepair manual",
                     "Toggle manual repair on/off"))
-            : Component.literal("DISABLED").withStyle(ChatFormatting.DARK_GRAY)
-                .append(Component.literal(" (admin)").withStyle(ChatFormatting.GRAY));
+            : disabledLabel(" (admin)");
         player.sendSystemMessage(
             Component.literal("  Manual repair:  ").withStyle(ChatFormatting.GRAY).append(manualStatus));
 
         if (passiveOn) {
-            String threshStr = threshold == 0 ? "none" : threshold + " levels";
             player.sendSystemMessage(
                 Component.literal("  XP threshold:   ").withStyle(ChatFormatting.GRAY)
-                    .append(Component.literal(threshStr)
-                        .withStyle(threshold == 0 ? ChatFormatting.YELLOW : ChatFormatting.AQUA))
+                    .append(thresholdLabel(threshold))
                     .append(Component.literal("  "))
                     .append(suggestButton("change", "/exprepair threshold ",
                         "Set min XP levels passive repair won't spend below\n"
@@ -230,7 +222,7 @@ public class Exprepair {
 
         MutableComponent tip = Component.literal("  ");
         if (manualOn) {
-            tip.append(Component.literal("Sneak + right-click in air to manually repair.  ")
+            tip.append(Component.literal("Sneak + sprint + right-click in air to manually repair.  ")
                 .withStyle(ChatFormatting.GRAY));
         }
         tip.append(runButton("? help", "/exprepair", "View all expRepair commands"));
@@ -242,136 +234,141 @@ public class Exprepair {
     // =========================================================================
 
     public static void registerCommands(CommandDispatcher<CommandSourceStack> dispatcher) {
-            dispatcher.register(
-                Commands.literal("exprepair")
-                    .executes(ctx -> showHelp(ctx.getSource()))
+        dispatcher.register(
+            Commands.literal("exprepair")
+                .executes(ctx -> showHelp(ctx.getSource()))
 
-                    // Player commands
-                    .then(Commands.literal("passive")
-                        .executes(ctx -> toggleFeature(ctx.getSource(), "Passive repair", "passive"))
-                    )
-                    .then(Commands.literal("manual")
-                        .executes(ctx -> toggleFeature(ctx.getSource(), "Manual repair", "manual"))
-                    )
-                    .then(Commands.literal("threshold")
-                        .executes(ctx -> showThreshold(ctx.getSource()))
-                        .then(Commands.argument("levels", IntegerArgument.integer(0))
-                            .executes(ctx -> setThreshold(ctx.getSource(),
-                                IntegerArgument.getInteger(ctx, "levels"))))
-                    )
-                    .then(Commands.literal("loginmessage")
-                        .executes(ctx -> toggleLoginMessage(ctx.getSource()))
-                    )
+                // Player commands
+                .then(Commands.literal("passive")
+                    .executes(ctx -> toggleMode(ctx.getSource(), true))
+                )
+                .then(Commands.literal("manual")
+                    .executes(ctx -> toggleMode(ctx.getSource(), false))
+                )
+                .then(Commands.literal("threshold")
+                    .executes(ctx -> showThreshold(ctx.getSource()))
+                    .then(Commands.argument("levels", IntegerArgument.integer(0))
+                        .executes(ctx -> setThreshold(ctx.getSource(),
+                            IntegerArgument.getInteger(ctx, "levels"))))
+                )
+                .then(Commands.literal("loginmessage")
+                    .executes(ctx -> toggleLoginMessage(ctx.getSource()))
+                )
 
-                    // Admin: per-player
-                    .then(Commands.literal("admin")
-                        .requires(Commands.hasPermission(CommandPermissionLevels.LEVEL_GAMEMASTERS))
-                        .then(Commands.argument("target", EntityArgument.player())
-                            .executes(ctx -> adminStatus(ctx.getSource(),
-                                EntityArgument.getPlayer(ctx, "target")))
-                            .then(Commands.literal("reset")
-                                .executes(ctx -> adminReset(ctx.getSource(),
-                                    EntityArgument.getPlayer(ctx, "target"))))
-                            .then(Commands.literal("passive")
-                                .then(Commands.literal("on")
-                                    .executes(ctx -> adminSetPassive(ctx.getSource(),
-                                        EntityArgument.getPlayer(ctx, "target"), true)))
-                                .then(Commands.literal("off")
-                                    .executes(ctx -> adminSetPassive(ctx.getSource(),
-                                        EntityArgument.getPlayer(ctx, "target"), false)))
-                            )
-                            .then(Commands.literal("manual")
-                                .then(Commands.literal("on")
-                                    .executes(ctx -> adminSetManual(ctx.getSource(),
-                                        EntityArgument.getPlayer(ctx, "target"), true)))
-                                .then(Commands.literal("off")
-                                    .executes(ctx -> adminSetManual(ctx.getSource(),
-                                        EntityArgument.getPlayer(ctx, "target"), false)))
-                            )
-                            .then(Commands.literal("threshold")
-                                .then(Commands.argument("levels", IntegerArgument.integer(0))
-                                    .executes(ctx -> adminSetThreshold(ctx.getSource(),
-                                        EntityArgument.getPlayer(ctx, "target"),
-                                        IntegerArgument.getInteger(ctx, "levels"))))
-                            )
-                        )
-
-                        // Admin: server settings
-                        .executes(ctx -> showDefaults(ctx.getSource()))
+                // Admin: per-player
+                .then(Commands.literal("admin")
+                    .requires(Commands.hasPermission(CommandPermissionLevels.LEVEL_GAMEMASTERS))
+                    .then(Commands.argument("target", EntityArgument.player())
+                        .executes(ctx -> adminStatus(ctx.getSource(),
+                            EntityArgument.getPlayer(ctx, "target")))
+                        .then(Commands.literal("reset")
+                            .executes(ctx -> adminReset(ctx.getSource(),
+                                EntityArgument.getPlayer(ctx, "target"))))
                         .then(Commands.literal("passive")
                             .then(Commands.literal("on")
-                                .executes(ctx -> setDefaultPassive(ctx.getSource(), true)))
+                                .executes(ctx -> adminSetMode(ctx.getSource(),
+                                    EntityArgument.getPlayer(ctx, "target"), true, true)))
                             .then(Commands.literal("off")
-                                .executes(ctx -> setDefaultPassive(ctx.getSource(), false)))
-                            .then(Commands.literal("allow")
-                                .then(Commands.literal("on")
-                                    .executes(ctx -> setAllowPassive(ctx.getSource(), true, true))
-                                    .then(Commands.literal("silent")
-                                        .executes(ctx -> setAllowPassive(ctx.getSource(), true, false)))
-                                )
-                                .then(Commands.literal("off")
-                                    .executes(ctx -> setAllowPassive(ctx.getSource(), false, true))
-                                    .then(Commands.literal("silent")
-                                        .executes(ctx -> setAllowPassive(ctx.getSource(), false, false)))
-                                )
-                            )
+                                .executes(ctx -> adminSetMode(ctx.getSource(),
+                                    EntityArgument.getPlayer(ctx, "target"), true, false)))
                         )
                         .then(Commands.literal("manual")
                             .then(Commands.literal("on")
-                                .executes(ctx -> setDefaultManual(ctx.getSource(), true)))
+                                .executes(ctx -> adminSetMode(ctx.getSource(),
+                                    EntityArgument.getPlayer(ctx, "target"), false, true)))
                             .then(Commands.literal("off")
-                                .executes(ctx -> setDefaultManual(ctx.getSource(), false)))
-                            .then(Commands.literal("allow")
-                                .then(Commands.literal("on")
-                                    .executes(ctx -> setAllowManual(ctx.getSource(), true, true))
-                                    .then(Commands.literal("silent")
-                                        .executes(ctx -> setAllowManual(ctx.getSource(), true, false)))
-                                )
-                                .then(Commands.literal("off")
-                                    .executes(ctx -> setAllowManual(ctx.getSource(), false, true))
-                                    .then(Commands.literal("silent")
-                                        .executes(ctx -> setAllowManual(ctx.getSource(), false, false)))
-                                )
-                            )
+                                .executes(ctx -> adminSetMode(ctx.getSource(),
+                                    EntityArgument.getPlayer(ctx, "target"), false, false)))
                         )
                         .then(Commands.literal("threshold")
-                            .executes(ctx -> showAdminThreshold(ctx.getSource()))
                             .then(Commands.argument("levels", IntegerArgument.integer(0))
-                                .executes(ctx -> setDefaultThreshold(ctx.getSource(),
+                                .executes(ctx -> adminSetThreshold(ctx.getSource(),
+                                    EntityArgument.getPlayer(ctx, "target"),
                                     IntegerArgument.getInteger(ctx, "levels"))))
                         )
-                        .then(Commands.literal("maxXpPerRepair")
-                            .executes(ctx -> showAdminMaxXp(ctx.getSource()))
-                            .then(Commands.argument("xp", IntegerArgument.integer(1))
-                                .executes(ctx -> setDefaultMaxXp(ctx.getSource(),
-                                    IntegerArgument.getInteger(ctx, "xp"))))
+                    )
+
+                    // Admin: server settings
+                    .executes(ctx -> showDefaults(ctx.getSource()))
+                    .then(Commands.literal("passive")
+                        .then(Commands.literal("on")
+                            .executes(ctx -> setDefaultMode(ctx.getSource(), true, true)))
+                        .then(Commands.literal("off")
+                            .executes(ctx -> setDefaultMode(ctx.getSource(), true, false)))
+                        .then(Commands.literal("allow")
+                            .then(Commands.literal("on")
+                                .executes(ctx -> setAllowMode(ctx.getSource(), true, true, true))
+                                .then(Commands.literal("silent")
+                                    .executes(ctx -> setAllowMode(ctx.getSource(), true, true, false)))
+                            )
+                            .then(Commands.literal("off")
+                                .executes(ctx -> setAllowMode(ctx.getSource(), true, false, true))
+                                .then(Commands.literal("silent")
+                                    .executes(ctx -> setAllowMode(ctx.getSource(), true, false, false)))
+                            )
                         )
-
-                        // Admin: reload
-                        .then(Commands.literal("reload")
-                            .executes(ctx -> adminReload(ctx.getSource(), true))
-                            .then(Commands.literal("silent")
-                                .executes(ctx -> adminReload(ctx.getSource(), false)))
+                    )
+                    .then(Commands.literal("manual")
+                        .then(Commands.literal("on")
+                            .executes(ctx -> setDefaultMode(ctx.getSource(), false, true)))
+                        .then(Commands.literal("off")
+                            .executes(ctx -> setDefaultMode(ctx.getSource(), false, false)))
+                        .then(Commands.literal("allow")
+                            .then(Commands.literal("on")
+                                .executes(ctx -> setAllowMode(ctx.getSource(), false, true, true))
+                                .then(Commands.literal("silent")
+                                    .executes(ctx -> setAllowMode(ctx.getSource(), false, true, false)))
+                            )
+                            .then(Commands.literal("off")
+                                .executes(ctx -> setAllowMode(ctx.getSource(), false, false, true))
+                                .then(Commands.literal("silent")
+                                    .executes(ctx -> setAllowMode(ctx.getSource(), false, false, false)))
+                            )
                         )
                     )
-
-                    // Player: version
-                    .then(Commands.literal("version")
-                        .executes(ctx -> showVersion(ctx.getSource()))
+                    .then(Commands.literal("threshold")
+                        .executes(ctx -> showAdminThreshold(ctx.getSource()))
+                        .then(Commands.argument("levels", IntegerArgument.integer(0))
+                            .executes(ctx -> setDefaultThreshold(ctx.getSource(),
+                                IntegerArgument.getInteger(ctx, "levels"))))
+                    )
+                    .then(Commands.literal("maxXpPerRepair")
+                        .executes(ctx -> showAdminMaxXp(ctx.getSource()))
+                        .then(Commands.argument("xp", IntegerArgument.integer(1))
+                            .executes(ctx -> setDefaultMaxXp(ctx.getSource(),
+                                IntegerArgument.getInteger(ctx, "xp"))))
                     )
 
-                    // Player: view own status
-                    .then(Commands.literal("status")
-                        .executes(ctx -> showPlayerStatus(ctx.getSource()))
+                    // Admin: which mods can block repair
+                    .then(Commands.literal("blockers")
+                        .executes(ctx -> showBlockers(ctx.getSource()))
                     )
 
-                    // Player: view server defaults (read-only)
-                    .then(Commands.literal("serverdefaults")
-                        .executes(ctx -> showServerDefaults(ctx.getSource()))
+                    // Admin: reload
+                    .then(Commands.literal("reload")
+                        .executes(ctx -> adminReload(ctx.getSource(), true))
+                        .then(Commands.literal("silent")
+                            .executes(ctx -> adminReload(ctx.getSource(), false)))
                     )
-            );
-            dispatcher.register(Commands.literal("er")
-                .redirect(dispatcher.getRoot().getChild("exprepair")));
+                )
+
+                // Player: version
+                .then(Commands.literal("version")
+                    .executes(ctx -> showVersion(ctx.getSource()))
+                )
+
+                // Player: view own status
+                .then(Commands.literal("status")
+                    .executes(ctx -> showPlayerStatus(ctx.getSource()))
+                )
+
+                // Player: view server defaults (read-only)
+                .then(Commands.literal("serverdefaults")
+                    .executes(ctx -> showServerDefaults(ctx.getSource()))
+                )
+        );
+        dispatcher.register(Commands.literal("er")
+            .redirect(dispatcher.getRoot().getChild("exprepair")));
     }
 
     // =========================================================================
@@ -379,7 +376,7 @@ public class Exprepair {
     // =========================================================================
 
     private static int showHelp(CommandSourceStack source) {
-        String version = getModVersion();
+        String version = modVersion;
         source.sendSuccess(() -> header("expRepair v" + version, "Player Commands"), false);
         source.sendSuccess(() -> Component.empty(), false);
 
@@ -391,14 +388,14 @@ public class Exprepair {
 
         source.sendSuccess(() -> Component.literal("  ")
             .append(suggestButton("/exprepair manual", "/exprepair manual", "Open manual repair options"))
-            .append(Component.literal("\n    Sneak + right-click in air to repair the held Mending item.\n"
+            .append(Component.literal("\n    Sneak + sprint + right-click in air to repair the held Mending item.\n"
                 + "    Uses up to " + maxXpPerRepair + " XP per click.").withStyle(ChatFormatting.GRAY)), false);
         source.sendSuccess(() -> Component.empty(), false);
 
         source.sendSuccess(() -> Component.literal("  ")
             .append(suggestButton("/exprepair threshold <levels>", "/exprepair threshold ",
                 "Click to type: /exprepair threshold <levels>\nExample: /exprepair threshold 30"))
-            .append(Component.literal("\n    Set an XP floor — passive repair will not spend XP that\n"
+            .append(Component.literal("\n    Set an XP floor. Passive repair will not spend XP that\n"
                 + "    would drop you below this many levels. Use 0 to clear.").withStyle(ChatFormatting.GRAY)), false);
         source.sendSuccess(() -> Component.literal("      ")
             .append(runButton("view", "/exprepair threshold", "View your current XP threshold"))
@@ -407,7 +404,7 @@ public class Exprepair {
                 "Type a level number then Enter.\nExample: /exprepair threshold 30\nUse 0 to clear."))
             .append(Component.literal("  "))
             .append(runButton("clear", "/exprepair threshold 0",
-                "Remove the XP floor — passive repair may use all XP.")), false);
+                "Remove the XP floor. Passive repair may use all XP.")), false);
         source.sendSuccess(() -> Component.empty(), false);
 
         source.sendSuccess(() -> Component.literal("  ")
@@ -447,8 +444,9 @@ public class Exprepair {
                 .append(Component.literal("\n    View or change server-wide settings.\n"
                     + "    Saves to config/exprepair.json immediately.\n"
                     + "    Sub-commands: passive on|off, manual on|off,\n"
+                    + "      passive allow on|off, manual allow on|off,\n"
                     + "      threshold <n>, maxXpPerRepair <n>,\n"
-                    + "      reload [silent]").withStyle(ChatFormatting.GRAY)), false);
+                    + "      blockers, reload [silent]").withStyle(ChatFormatting.GRAY)), false);
             source.sendSuccess(() -> Component.empty(), false);
 
             source.sendSuccess(() -> Component.literal("  ")
@@ -461,30 +459,21 @@ public class Exprepair {
         return 1;
     }
 
-    private static int toggleFeature(CommandSourceStack source, String label, String subcommand)
-            throws CommandSyntaxException {
-        ServerPlayer player = source.getPlayerOrException();
-        boolean featureAllowed = subcommand.equals("passive") ? allowPassive : allowManual;
-        if (!featureAllowed) {
+    private static int toggleMode(CommandSourceStack source, boolean passive) throws CommandSyntaxException {
+        ServerPlayer player     = source.getPlayerOrException();
+        String       label      = passive ? "Passive repair" : "Manual repair";
+        String       otherLabel = passive ? "Manual repair"  : "Passive repair";
+        String       subcommand = passive ? "passive" : "manual";
+        if (!(passive ? allowPassive : allowManual)) {
             source.sendFailure(Component.literal("  " + label + " has been disabled by the server administrator.")
                 .withStyle(ChatFormatting.RED));
             return 0;
         }
 
-        boolean isPassive   = subcommand.equals("passive");
-        String  otherLabel  = isPassive ? "Manual repair" : "Passive repair";
-        UUID    uuid        = player.getUUID();
-
-        boolean current    = isPassive ? PlayerDataStore.isPassivePermanent(uuid) : PlayerDataStore.isManualPermanent(uuid);
-        boolean newState   = !current;
-        boolean otherWasOn = newState && (isPassive ? PlayerDataStore.isManualPermanent(uuid) : PlayerDataStore.isPassivePermanent(uuid));
-
-        if (isPassive) { PlayerDataStore.setPassivePermanent(uuid, newState); }
-        else           { PlayerDataStore.setManualPermanent(uuid, newState); }
-        if (newState) {
-            if (isPassive) { PlayerDataStore.setManualPermanent(uuid, false); }
-            else           { PlayerDataStore.setPassivePermanent(uuid, false); }
-        }
+        UUID    uuid       = player.getUUID();
+        boolean newState   = !(passive ? PlayerDataStore.isPassivePermanent(uuid) : PlayerDataStore.isManualPermanent(uuid));
+        boolean otherWasOn = newState && (passive ? PlayerDataStore.isManualPermanent(uuid) : PlayerDataStore.isPassivePermanent(uuid));
+        PlayerDataStore.setMode(uuid, passive, newState);
 
         source.sendSuccess(() -> Component.literal("  " + label + " ").withStyle(ChatFormatting.GRAY)
             .append(statusLabel(newState)), false);
@@ -494,11 +483,11 @@ public class Exprepair {
                 .append(Component.literal("OFF").withStyle(ChatFormatting.RED))
                 .append(Component.literal("  (only one mode can be active at a time)").withStyle(ChatFormatting.GRAY)), false);
         }
-        if (newState && subcommand.equals("manual")) {
-            source.sendSuccess(() -> Component.literal("  Tip: sneak + right-click in air while holding a damaged Mending item.")
+        if (newState && !passive) {
+            source.sendSuccess(() -> Component.literal("  Tip: sneak + sprint + right-click in air while holding a damaged Mending item.")
                 .withStyle(ChatFormatting.GRAY), false);
         }
-        if (newState && subcommand.equals("passive")) {
+        if (newState && passive) {
             source.sendSuccess(() -> Component.literal("  Tip: use ").withStyle(ChatFormatting.GRAY)
                 .append(suggestButton("/exprepair threshold <levels>", "/exprepair threshold ",
                     "Protect a minimum XP level from passive repair.\nExample: /exprepair threshold 30"))
@@ -506,7 +495,7 @@ public class Exprepair {
         }
         source.sendSuccess(() -> Component.literal("  ")
             .append(runButton("undo", "/exprepair " + subcommand,
-                "Undo — turn " + label + " back " + (newState ? "OFF" : "ON") + ".")), false);
+                "Undo: turn " + label + " back " + (newState ? "OFF" : "ON") + ".")), false);
 
         return 1;
     }
@@ -526,11 +515,11 @@ public class Exprepair {
         if (threshold == 0) {
             source.sendSuccess(() -> Component.literal("  Current: ").withStyle(ChatFormatting.GRAY)
                 .append(Component.literal("none").withStyle(ChatFormatting.YELLOW))
-                .append(Component.literal(" — all XP may be used for repairs.").withStyle(ChatFormatting.GRAY)), false);
+                .append(Component.literal(". All XP may be used for repairs.").withStyle(ChatFormatting.GRAY)), false);
         } else {
             source.sendSuccess(() -> Component.literal("  Current: ").withStyle(ChatFormatting.GRAY)
                 .append(Component.literal(threshold + " levels").withStyle(ChatFormatting.AQUA))
-                .append(Component.literal(" — XP below this will not be spent.").withStyle(ChatFormatting.GRAY)), false);
+                .append(Component.literal(". XP below this will not be spent.").withStyle(ChatFormatting.GRAY)), false);
         }
 
         source.sendSuccess(() -> Component.empty(), false);
@@ -539,7 +528,7 @@ public class Exprepair {
                 "Type a level number then Enter.\nExamples:\n  /exprepair threshold 30\n  /exprepair threshold 0  (clear)"))
             .append(Component.literal("  "))
             .append(runButton("clear", "/exprepair threshold 0",
-                "Remove the XP floor — passive repair may use all XP.")), false);
+                "Remove the XP floor. Passive repair may use all XP.")), false);
 
         return 1;
     }
@@ -596,10 +585,8 @@ public class Exprepair {
         source.sendSuccess(() -> Component.literal("  Manual repair:  ").withStyle(ChatFormatting.GRAY)
             .append(statusLabel(manualOn)), false);
 
-        String threshStr = threshold == 0 ? "none" : threshold + " levels";
         source.sendSuccess(() -> Component.literal("  XP threshold:   ").withStyle(ChatFormatting.GRAY)
-            .append(Component.literal(threshStr)
-                .withStyle(threshold == 0 ? ChatFormatting.YELLOW : ChatFormatting.AQUA)), false);
+            .append(thresholdLabel(threshold)), false);
 
         source.sendSuccess(() -> Component.empty(), false);
         source.sendSuccess(() -> Component.literal("  Actions:  ").withStyle(ChatFormatting.GRAY)
@@ -607,7 +594,7 @@ public class Exprepair {
                 "Reset " + name + " to server defaults:\n"
                 + "  Passive: " + (defaultPassive ? "ON" : "OFF") + "\n"
                 + "  Manual: "  + (defaultManual  ? "ON" : "OFF") + "\n"
-                + "  Threshold: " + (defaultThreshold == 0 ? "none" : defaultThreshold + " levels")))
+                + "  Threshold: " + thresholdText(defaultThreshold)))
             .append(Component.literal("  "))
             .append(suggestButton("passive...", "/exprepair admin " + name + " passive ",
                 "/exprepair admin " + name + " passive on|off"))
@@ -622,12 +609,9 @@ public class Exprepair {
     }
 
     private static int adminReset(CommandSourceStack source, ServerPlayer target) {
-        PlayerDataStore.setPassivePermanent(target.getUUID(), defaultPassive);
-        PlayerDataStore.setManualPermanent(target.getUUID(), defaultManual);
-        PlayerDataStore.setPassiveThreshold(target.getUUID(), defaultThreshold);
+        PlayerDataStore.reset(target.getUUID(), defaultPassive, defaultManual, defaultThreshold);
 
-        String name      = target.getName().getString();
-        String threshStr = defaultThreshold == 0 ? "none" : defaultThreshold + " levels";
+        String name = target.getName().getString();
 
         source.sendSuccess(() -> Component.literal("  " + name + " reset to server defaults.")
             .withStyle(ChatFormatting.GREEN), true);
@@ -636,7 +620,7 @@ public class Exprepair {
             .append(Component.literal("  Manual: ").withStyle(ChatFormatting.GRAY))
             .append(statusLabel(defaultManual))
             .append(Component.literal("  Threshold: ").withStyle(ChatFormatting.GRAY))
-            .append(Component.literal(threshStr).withStyle(ChatFormatting.YELLOW)), false);
+            .append(thresholdLabel(defaultThreshold)), false);
 
         target.sendSystemMessage(header("expRepair", "your settings were reset by an admin"));
         target.sendSystemMessage(
@@ -645,56 +629,36 @@ public class Exprepair {
                 .append(Component.literal("  Manual: ").withStyle(ChatFormatting.GRAY))
                 .append(statusLabel(defaultManual))
                 .append(Component.literal("  Threshold: ").withStyle(ChatFormatting.GRAY))
-                .append(Component.literal(threshStr).withStyle(ChatFormatting.YELLOW)));
+                .append(thresholdLabel(defaultThreshold)));
         target.sendSystemMessage(
             Component.literal("  ").append(runButton("? help", "/exprepair", "View all expRepair commands")));
 
         return 1;
     }
 
-    private static int adminSetPassive(CommandSourceStack source, ServerPlayer target, boolean state) {
-        String name = target.getName().getString();
-        PlayerDataStore.setPassivePermanent(target.getUUID(), state);
-        if (state) PlayerDataStore.setManualPermanent(target.getUUID(), false);
+    private static int adminSetMode(CommandSourceStack source, ServerPlayer target, boolean passive, boolean state) {
+        String name  = target.getName().getString();
+        String mode  = passive ? "passive" : "manual";
+        String other = passive ? "manual" : "passive";
+        PlayerDataStore.setMode(target.getUUID(), passive, state);
 
-        source.sendSuccess(() -> Component.literal("  " + name + " passive repair ").withStyle(ChatFormatting.GRAY)
+        source.sendSuccess(() -> Component.literal("  " + name + " " + mode + " repair ").withStyle(ChatFormatting.GRAY)
             .append(statusLabel(state)), true);
         if (state) {
-            source.sendSuccess(() -> Component.literal("  " + name + " manual repair ").withStyle(ChatFormatting.GRAY)
+            source.sendSuccess(() -> Component.literal("  " + name + " " + other + " repair ").withStyle(ChatFormatting.GRAY)
                 .append(Component.literal("OFF").withStyle(ChatFormatting.RED))
                 .append(Component.literal("  (only one mode active at a time)").withStyle(ChatFormatting.GRAY)), false);
         }
 
         target.sendSystemMessage(
             Component.literal("  expRepair ").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)
-                .append(Component.literal("Passive repair ").withStyle(s -> s.withColor(ChatFormatting.GRAY).withBold(false)))
+                .append(Component.literal(passive ? "Passive repair " : "Manual repair ")
+                    .withStyle(s -> s.withColor(ChatFormatting.GRAY).withBold(false)))
                 .append(statusLabel(state))
                 .append(Component.literal(" set by admin.").withStyle(ChatFormatting.GRAY)));
-
-        return 1;
-    }
-
-    private static int adminSetManual(CommandSourceStack source, ServerPlayer target, boolean state) {
-        String name = target.getName().getString();
-        PlayerDataStore.setManualPermanent(target.getUUID(), state);
-        if (state) PlayerDataStore.setPassivePermanent(target.getUUID(), false);
-
-        source.sendSuccess(() -> Component.literal("  " + name + " manual repair ").withStyle(ChatFormatting.GRAY)
-            .append(statusLabel(state)), true);
-        if (state) {
-            source.sendSuccess(() -> Component.literal("  " + name + " passive repair ").withStyle(ChatFormatting.GRAY)
-                .append(Component.literal("OFF").withStyle(ChatFormatting.RED))
-                .append(Component.literal("  (only one mode active at a time)").withStyle(ChatFormatting.GRAY)), false);
-        }
-
-        target.sendSystemMessage(
-            Component.literal("  expRepair ").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)
-                .append(Component.literal("Manual repair ").withStyle(s -> s.withColor(ChatFormatting.GRAY).withBold(false)))
-                .append(statusLabel(state))
-                .append(Component.literal(" set by admin.").withStyle(ChatFormatting.GRAY)));
-        if (state) {
+        if (state && !passive) {
             target.sendSystemMessage(
-                Component.literal("  Sneak + right-click in air to repair a held Mending item.")
+                Component.literal("  Sneak + sprint + right-click in air to repair a held Mending item.")
                     .withStyle(ChatFormatting.GRAY));
         }
 
@@ -703,17 +667,16 @@ public class Exprepair {
 
     private static int adminSetThreshold(CommandSourceStack source, ServerPlayer target, int levels) {
         PlayerDataStore.setPassiveThreshold(target.getUUID(), levels);
-        String name      = target.getName().getString();
-        String threshStr = levels == 0 ? "none" : levels + " levels";
+        String name = target.getName().getString();
 
         source.sendSuccess(() -> Component.literal("  " + name + " XP threshold set to ").withStyle(ChatFormatting.GREEN)
-            .append(Component.literal(threshStr).withStyle(levels == 0 ? ChatFormatting.YELLOW : ChatFormatting.AQUA))
+            .append(thresholdLabel(levels))
             .append(Component.literal(".").withStyle(ChatFormatting.GREEN)), true);
 
         target.sendSystemMessage(
             Component.literal("  expRepair ").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)
                 .append(Component.literal("XP threshold set to ").withStyle(s -> s.withColor(ChatFormatting.GRAY).withBold(false)))
-                .append(Component.literal(threshStr).withStyle(levels == 0 ? ChatFormatting.YELLOW : ChatFormatting.AQUA))
+                .append(thresholdLabel(levels))
                 .append(Component.literal(" by admin.").withStyle(ChatFormatting.GRAY)));
 
         return 1;
@@ -734,31 +697,39 @@ public class Exprepair {
         source.sendSuccess(() -> Component.literal("  Allow manual:      ").withStyle(ChatFormatting.GRAY)
             .append(statusLabel(allowManual)), false);
         source.sendSuccess(() -> Component.literal("  Default threshold: ").withStyle(ChatFormatting.GRAY)
-            .append(Component.literal(defaultThreshold == 0 ? "none" : defaultThreshold + " levels")
-                .withStyle(defaultThreshold == 0 ? ChatFormatting.YELLOW : ChatFormatting.AQUA)), false);
+            .append(thresholdLabel(defaultThreshold)), false);
         if (doBroadcast) {
-            String threshStr = defaultThreshold == 0 ? "none" : defaultThreshold + " levels";
             MutableComponent broadcast = header("expRepair", "config reloaded")
                 .append(Component.literal("\n  Max XP/repair: ").withStyle(ChatFormatting.GRAY))
                 .append(Component.literal(maxXpPerRepair + " XP").withStyle(ChatFormatting.AQUA))
                 .append(Component.literal("  |  Passive: ").withStyle(ChatFormatting.GRAY))
-                .append(allowPassive ? statusLabel(defaultPassive) : Component.literal("DISABLED").withStyle(ChatFormatting.DARK_GRAY))
+                .append(allowPassive ? statusLabel(defaultPassive) : disabledLabel(""))
                 .append(Component.literal("  |  Manual: ").withStyle(ChatFormatting.GRAY))
-                .append(allowManual ? statusLabel(defaultManual) : Component.literal("DISABLED").withStyle(ChatFormatting.DARK_GRAY))
+                .append(allowManual ? statusLabel(defaultManual) : disabledLabel(""))
                 .append(Component.literal("  |  Threshold: ").withStyle(ChatFormatting.GRAY))
-                .append(Component.literal(threshStr).withStyle(defaultThreshold == 0 ? ChatFormatting.YELLOW : ChatFormatting.AQUA));
+                .append(thresholdLabel(defaultThreshold));
             source.getServer().getPlayerList().getPlayers()
                 .forEach(p -> p.sendSystemMessage(broadcast));
         }
         return 1;
     }
 
-    private static String getModVersion() {
-        return modVersion;
+    private static int showBlockers(CommandSourceStack source) {
+        List<String> mods = RepairBlockers.modIds();
+        source.sendSuccess(() -> header("expRepair", "Repair Blockers"), false);
+        source.sendSuccess(() -> Component.literal("  Mods that can pause repair for a player:").withStyle(ChatFormatting.GRAY), false);
+        if (mods.isEmpty()) {
+            source.sendSuccess(() -> Component.literal("  none").withStyle(ChatFormatting.YELLOW), false);
+        }
+        for (String mod : mods) {
+            source.sendSuccess(() -> Component.literal("  - ").withStyle(ChatFormatting.GRAY)
+                .append(Component.literal(mod).withStyle(ChatFormatting.AQUA)), false);
+        }
+        return 1;
     }
 
     private static int showVersion(CommandSourceStack source) {
-        String version = getModVersion();
+        String version = modVersion;
         source.sendSuccess(() -> Component.literal("◆ ").withStyle(ChatFormatting.GOLD)
             .append(Component.literal("expRepair").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD))
             .append(Component.literal(" v" + version).withStyle(s -> s.withColor(ChatFormatting.AQUA).withBold(false))), false);
@@ -776,8 +747,7 @@ public class Exprepair {
 
         MutableComponent passiveLine = Component.literal("  Passive repair: ").withStyle(ChatFormatting.GRAY);
         if (!allowPassive) {
-            passiveLine.append(Component.literal("DISABLED").withStyle(ChatFormatting.DARK_GRAY))
-                .append(Component.literal(" (blocked by admin)").withStyle(ChatFormatting.GRAY));
+            passiveLine.append(disabledLabel(" (blocked by admin)"));
         } else {
             passiveLine.append(statusLabel(passiveOn));
         }
@@ -785,17 +755,14 @@ public class Exprepair {
 
         MutableComponent manualLine = Component.literal("  Manual repair:  ").withStyle(ChatFormatting.GRAY);
         if (!allowManual) {
-            manualLine.append(Component.literal("DISABLED").withStyle(ChatFormatting.DARK_GRAY))
-                .append(Component.literal(" (blocked by admin)").withStyle(ChatFormatting.GRAY));
+            manualLine.append(disabledLabel(" (blocked by admin)"));
         } else {
             manualLine.append(statusLabel(manualOn));
         }
         source.sendSuccess(() -> manualLine, false);
 
-        String threshStr = threshold == 0 ? "none" : threshold + " levels";
         source.sendSuccess(() -> Component.literal("  XP threshold:   ").withStyle(ChatFormatting.GRAY)
-            .append(Component.literal(threshStr)
-                .withStyle(threshold == 0 ? ChatFormatting.YELLOW : ChatFormatting.AQUA)), false);
+            .append(thresholdLabel(threshold)), false);
 
         source.sendSuccess(() -> Component.empty(), false);
         source.sendSuccess(() -> Component.literal("  ")
@@ -818,18 +785,14 @@ public class Exprepair {
 
         source.sendSuccess(() -> Component.literal("  Passive repair:    ").withStyle(ChatFormatting.GRAY)
             .append(allowPassive ? statusLabel(defaultPassive)
-                : Component.literal("DISABLED").withStyle(ChatFormatting.DARK_GRAY)
-                    .append(Component.literal(" (blocked by admin)").withStyle(ChatFormatting.GRAY))), false);
+                : disabledLabel(" (blocked by admin)")), false);
 
         source.sendSuccess(() -> Component.literal("  Manual repair:     ").withStyle(ChatFormatting.GRAY)
             .append(allowManual ? statusLabel(defaultManual)
-                : Component.literal("DISABLED").withStyle(ChatFormatting.DARK_GRAY)
-                    .append(Component.literal(" (blocked by admin)").withStyle(ChatFormatting.GRAY))), false);
+                : disabledLabel(" (blocked by admin)")), false);
 
-        String threshStr = defaultThreshold == 0 ? "none" : defaultThreshold + " levels";
         source.sendSuccess(() -> Component.literal("  Default threshold: ").withStyle(ChatFormatting.GRAY)
-            .append(Component.literal(threshStr)
-                .withStyle(defaultThreshold == 0 ? ChatFormatting.YELLOW : ChatFormatting.AQUA)), false);
+            .append(thresholdLabel(defaultThreshold)), false);
 
         source.sendSuccess(() -> Component.literal("  Max XP per repair: ").withStyle(ChatFormatting.GRAY)
             .append(Component.literal(maxXpPerRepair + " XP").withStyle(ChatFormatting.AQUA)), false);
@@ -877,10 +840,8 @@ public class Exprepair {
             .append(runButton("block", "/exprepair admin manual allow off",
                 "Prevent players from using manual repair entirely")), false);
 
-        String threshStr = defaultThreshold == 0 ? "none" : defaultThreshold + " levels";
         source.sendSuccess(() -> Component.literal("  Default threshold: ").withStyle(ChatFormatting.GRAY)
-            .append(Component.literal(threshStr)
-                .withStyle(defaultThreshold == 0 ? ChatFormatting.YELLOW : ChatFormatting.AQUA))
+            .append(thresholdLabel(defaultThreshold))
             .append(Component.literal("  "))
             .append(suggestButton("set", "/exprepair admin threshold ",
                 "Set default XP threshold\n/exprepair admin threshold <levels>"))
@@ -896,15 +857,17 @@ public class Exprepair {
         return 1;
     }
 
-    private static int setDefaultPassive(CommandSourceStack source, boolean state) {
-        defaultPassive = state;
-        if (state) defaultManual = false;
+    private static int setDefaultMode(CommandSourceStack source, boolean passive, boolean state) {
+        String mode  = passive ? "passive" : "manual";
+        String other = passive ? "manual" : "passive";
+        if (passive) { defaultPassive = state; if (state) defaultManual  = false; }
+        else         { defaultManual  = state; if (state) defaultPassive = false; }
         saveConfig();
-        source.sendSuccess(() -> Component.literal("  Default passive repair set to ").withStyle(ChatFormatting.GREEN)
+        source.sendSuccess(() -> Component.literal("  Default " + mode + " repair set to ").withStyle(ChatFormatting.GREEN)
             .append(statusLabel(state))
             .append(Component.literal(". Saved to config.").withStyle(ChatFormatting.GREEN)), true);
         if (state) {
-            source.sendSuccess(() -> Component.literal("  Default manual repair set to ").withStyle(ChatFormatting.GRAY)
+            source.sendSuccess(() -> Component.literal("  Default " + other + " repair set to ").withStyle(ChatFormatting.GRAY)
                 .append(Component.literal("OFF").withStyle(ChatFormatting.RED))
                 .append(Component.literal("  (only one mode can be default at a time)").withStyle(ChatFormatting.GRAY)), false);
         }
@@ -915,69 +878,26 @@ public class Exprepair {
         return 1;
     }
 
-    private static int setDefaultManual(CommandSourceStack source, boolean state) {
-        defaultManual = state;
-        if (state) defaultPassive = false;
-        saveConfig();
-        source.sendSuccess(() -> Component.literal("  Default manual repair set to ").withStyle(ChatFormatting.GREEN)
-            .append(statusLabel(state))
-            .append(Component.literal(". Saved to config.").withStyle(ChatFormatting.GREEN)), true);
-        if (state) {
-            source.sendSuccess(() -> Component.literal("  Default passive repair set to ").withStyle(ChatFormatting.GRAY)
-                .append(Component.literal("OFF").withStyle(ChatFormatting.RED))
-                .append(Component.literal("  (only one mode can be default at a time)").withStyle(ChatFormatting.GRAY)), false);
-        }
-        source.sendSuccess(() -> Component.literal("  Use ").withStyle(ChatFormatting.GRAY)
-            .append(suggestButton("/exprepair admin <player> reset", "/exprepair admin ",
-                "Reset a specific player to apply new defaults"))
-            .append(Component.literal(" to apply to an existing player.").withStyle(ChatFormatting.GRAY)), false);
-        return 1;
-    }
-
-    private static int setAllowPassive(CommandSourceStack source, boolean state, boolean doBroadcast) {
-        allowPassive = state;
+    private static int setAllowMode(CommandSourceStack source, boolean passive, boolean state, boolean doBroadcast) {
+        String label = passive ? "Passive repair" : "Manual repair";
+        String mode  = passive ? "passive" : "manual";
+        if (passive) allowPassive = state;
+        else         allowManual  = state;
         saveConfig();
         if (state) {
-            source.sendSuccess(() -> Component.literal("  Passive repair is now ")
+            source.sendSuccess(() -> Component.literal("  " + label + " is now ")
                 .withStyle(ChatFormatting.GREEN)
                 .append(Component.literal("ALLOWED").withStyle(ChatFormatting.GREEN))
                 .append(Component.literal(". Players may enable it. Saved to config.").withStyle(ChatFormatting.GREEN)), true);
         } else {
-            source.sendSuccess(() -> Component.literal("  Passive repair is now ")
+            source.sendSuccess(() -> Component.literal("  " + label + " is now ")
                 .withStyle(ChatFormatting.RED)
                 .append(Component.literal("BLOCKED").withStyle(ChatFormatting.RED))
-                .append(Component.literal(". No player can use passive repair. Saved to config.").withStyle(ChatFormatting.RED)), true);
+                .append(Component.literal(". No player can use " + mode + " repair. Saved to config.").withStyle(ChatFormatting.RED)), true);
         }
         if (doBroadcast) {
             MutableComponent broadcast = header("expRepair", "server update")
-                .append(Component.literal("\n  Passive repair has been ").withStyle(ChatFormatting.GRAY))
-                .append(state
-                    ? Component.literal("ALLOWED").withStyle(ChatFormatting.GREEN)
-                    : Component.literal("BLOCKED").withStyle(ChatFormatting.RED))
-                .append(Component.literal(" by an administrator.").withStyle(ChatFormatting.GRAY));
-            source.getServer().getPlayerList().getPlayers()
-                .forEach(p -> p.sendSystemMessage(broadcast));
-        }
-        return 1;
-    }
-
-    private static int setAllowManual(CommandSourceStack source, boolean state, boolean doBroadcast) {
-        allowManual = state;
-        saveConfig();
-        if (state) {
-            source.sendSuccess(() -> Component.literal("  Manual repair is now ")
-                .withStyle(ChatFormatting.GREEN)
-                .append(Component.literal("ALLOWED").withStyle(ChatFormatting.GREEN))
-                .append(Component.literal(". Players may enable it. Saved to config.").withStyle(ChatFormatting.GREEN)), true);
-        } else {
-            source.sendSuccess(() -> Component.literal("  Manual repair is now ")
-                .withStyle(ChatFormatting.RED)
-                .append(Component.literal("BLOCKED").withStyle(ChatFormatting.RED))
-                .append(Component.literal(". No player can use manual repair. Saved to config.").withStyle(ChatFormatting.RED)), true);
-        }
-        if (doBroadcast) {
-            MutableComponent broadcast = header("expRepair", "server update")
-                .append(Component.literal("\n  Manual repair has been ").withStyle(ChatFormatting.GRAY))
+                .append(Component.literal("\n  " + label + " has been ").withStyle(ChatFormatting.GRAY))
                 .append(state
                     ? Component.literal("ALLOWED").withStyle(ChatFormatting.GREEN)
                     : Component.literal("BLOCKED").withStyle(ChatFormatting.RED))
@@ -989,10 +909,8 @@ public class Exprepair {
     }
 
     private static int showAdminThreshold(CommandSourceStack source) {
-        String threshStr = defaultThreshold == 0 ? "none" : defaultThreshold + " levels";
         source.sendSuccess(() -> Component.literal("  Default XP threshold: ").withStyle(ChatFormatting.GRAY)
-            .append(Component.literal(threshStr)
-                .withStyle(defaultThreshold == 0 ? ChatFormatting.YELLOW : ChatFormatting.AQUA))
+            .append(thresholdLabel(defaultThreshold))
             .append(Component.literal("  "))
             .append(suggestButton("set", "/exprepair admin threshold ",
                 "Set default XP threshold\n/exprepair admin threshold <levels>\nUse 0 to clear"))
@@ -1013,9 +931,8 @@ public class Exprepair {
     private static int setDefaultThreshold(CommandSourceStack source, int levels) {
         defaultThreshold = levels;
         saveConfig();
-        String threshStr = levels == 0 ? "none" : levels + " levels";
         source.sendSuccess(() -> Component.literal("  Default XP threshold set to ").withStyle(ChatFormatting.GREEN)
-            .append(Component.literal(threshStr).withStyle(levels == 0 ? ChatFormatting.YELLOW : ChatFormatting.AQUA))
+            .append(thresholdLabel(levels))
             .append(Component.literal(". Saved to config.").withStyle(ChatFormatting.GREEN)), true);
         return 1;
     }
@@ -1035,30 +952,27 @@ public class Exprepair {
 
     private static void loadConfig() {
         Path configPath = configDir.resolve("exprepair.json");
-        Gson gson = new GsonBuilder().setPrettyPrinting().create();
-
-        if (Files.exists(configPath)) {
-            try (Reader reader = Files.newBufferedReader(configPath)) {
-                JsonObject obj = gson.fromJson(reader, JsonObject.class);
-                if (obj != null) {
-                    if (obj.has("maxXpPerRepair"))  maxXpPerRepair   = Math.max(1,  obj.get("maxXpPerRepair").getAsInt());
-                    if (obj.has("defaultPassive"))   defaultPassive   = obj.get("defaultPassive").getAsBoolean();
-                    if (obj.has("defaultManual"))    defaultManual    = obj.get("defaultManual").getAsBoolean();
-                    if (obj.has("defaultThreshold")) defaultThreshold = Math.max(0, obj.get("defaultThreshold").getAsInt());
-                    if (obj.has("allowPassive"))     allowPassive     = obj.get("allowPassive").getAsBoolean();
-                    if (obj.has("allowManual"))      allowManual      = obj.get("allowManual").getAsBoolean();
-                    // Safety: both defaults cannot be on simultaneously; manual wins
-                    if (defaultPassive && defaultManual) defaultPassive = false;
-                }
-            } catch (Exception e) { /* keep defaults */ }
-        } else {
+        if (!Files.exists(configPath)) {
             saveConfig();
+            return;
+        }
+        try (Reader reader = Files.newBufferedReader(configPath)) {
+            JsonObject obj = GSON.fromJson(reader, JsonObject.class);
+            if (obj == null) return;
+            if (obj.has("maxXpPerRepair"))   maxXpPerRepair   = Math.max(1, obj.get("maxXpPerRepair").getAsInt());
+            if (obj.has("defaultPassive"))   defaultPassive   = obj.get("defaultPassive").getAsBoolean();
+            if (obj.has("defaultManual"))    defaultManual    = obj.get("defaultManual").getAsBoolean();
+            if (obj.has("defaultThreshold")) defaultThreshold = Math.max(0, obj.get("defaultThreshold").getAsInt());
+            if (obj.has("allowPassive"))     allowPassive     = obj.get("allowPassive").getAsBoolean();
+            if (obj.has("allowManual"))      allowManual      = obj.get("allowManual").getAsBoolean();
+            // Only one mode can be the default; manual wins
+            if (defaultPassive && defaultManual) defaultPassive = false;
+        } catch (Exception e) {
+            JsonFiles.keepBroken(configPath, e);
         }
     }
 
     private static void saveConfig() {
-        Path configPath = configDir.resolve("exprepair.json");
-        Gson gson = new GsonBuilder().setPrettyPrinting().create();
         JsonObject obj = new JsonObject();
         obj.addProperty("maxXpPerRepair",   maxXpPerRepair);
         obj.addProperty("defaultPassive",   defaultPassive);
@@ -1066,9 +980,11 @@ public class Exprepair {
         obj.addProperty("defaultThreshold", defaultThreshold);
         obj.addProperty("allowPassive",     allowPassive);
         obj.addProperty("allowManual",      allowManual);
-        try (Writer writer = Files.newBufferedWriter(configPath)) {
-            gson.toJson(obj, writer);
-        } catch (Exception e) { /* ignore */ }
+        try {
+            JsonFiles.write(configDir.resolve("exprepair.json"), GSON.toJson(obj));
+        } catch (Exception e) {
+            RepairBlockers.LOGGER.warn("[expRepair] Could not save exprepair.json: {}", e.toString());
+        }
     }
 
     // =========================================================================
@@ -1078,8 +994,24 @@ public class Exprepair {
     private static MutableComponent header(String title, String subtitle) {
         return Component.literal("◆ ").withStyle(ChatFormatting.GOLD)
             .append(Component.literal(title).withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD))
-            .append(Component.literal(" — " + subtitle)
+            .append(Component.literal(" - " + subtitle)
                 .withStyle(s -> s.withColor(ChatFormatting.GRAY).withBold(false)));
+    }
+
+    private static String thresholdText(int levels) {
+        return levels == 0 ? "none" : levels + " levels";
+    }
+
+    private static MutableComponent thresholdLabel(int levels) {
+        return Component.literal(thresholdText(levels))
+            .withStyle(levels == 0 ? ChatFormatting.YELLOW : ChatFormatting.AQUA);
+    }
+
+    /** "DISABLED" in dark gray, with an optional gray note such as " (admin)". */
+    private static MutableComponent disabledLabel(String note) {
+        MutableComponent label = Component.literal("DISABLED").withStyle(ChatFormatting.DARK_GRAY);
+        if (!note.isEmpty()) label.append(Component.literal(note).withStyle(ChatFormatting.GRAY));
+        return label;
     }
 
     private static MutableComponent statusLabel(boolean on) {
@@ -1118,30 +1050,27 @@ public class Exprepair {
     }
 
 
-    private static int getTotalXp(Player player) {
+    // XP totals are long: past about 21,000 levels they no longer fit in an int
+
+    private static long getTotalXp(Player player) {
         return getXpToReachLevel(player.experienceLevel)
             + Math.round(player.experienceProgress * player.getXpNeededForNextLevel());
     }
 
-    private static void drainXp(Player player, int amount) {
-        int remaining = Math.max(0, getTotalXp(player) - amount);
-        int newLevel  = getLevelFromXp(remaining);
-        int leftover  = remaining - getXpToReachLevel(newLevel);
-        ServerPlayer serverPlayer = (ServerPlayer) player;
-        serverPlayer.setExperienceLevels(newLevel);
-        serverPlayer.setExperiencePoints(leftover);
+    private static void drainXp(ServerPlayer player, int amount) {
+        long remaining = Math.max(0, getTotalXp(player) - amount);
+        // Draining only lowers the level, so count down from the current one
+        int newLevel = player.experienceLevel;
+        while (newLevel > 0 && getXpToReachLevel(newLevel) > remaining) newLevel--;
+        player.setExperienceLevels(newLevel);
+        player.setExperiencePoints((int) (remaining - getXpToReachLevel(newLevel)));
     }
 
-    private static int getLevelFromXp(int totalXp) {
-        int level = 0;
-        while (getXpToReachLevel(level + 1) <= totalXp) level++;
-        return level;
-    }
-
-    private static int getXpToReachLevel(int level) {
-        if (level <= 16) return level * level + 6 * level;
-        if (level <= 31) return (int)(2.5 * level * level - 40.5 * level + 360);
-        return (int)(4.5 * level * level - 162.5 * level + 2220);
+    /** Total XP needed to reach a level (vanilla formula). Very large levels cap at Long.MAX_VALUE. */
+    private static long getXpToReachLevel(int level) {
+        if (level <= 16) return (long) level * level + 6L * level;
+        if (level <= 31) return (long) (2.5 * level * level - 40.5 * level + 360);
+        return (long) (4.5 * level * level - 162.5 * level + 2220);
     }
 
 }

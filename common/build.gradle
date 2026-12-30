@@ -5,6 +5,7 @@ plugins {
 
 architectury {
     common(rootProject.enabled_platforms.split(","))
+    injectInjectables = false   // no @ExpectPlatform used; keeps the Architectury helper class out of the jar
 }
 
 loom {

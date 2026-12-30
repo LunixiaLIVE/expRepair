@@ -7,7 +7,8 @@ license = "MIT"
     version = "${version}"
     displayName = "expRepair"
     description = "Passive or manual item repair using XP, with per-player toggles and admin controls."
-    displayURL = "https://github.com/LunixiaLIVE/Lunixia-Minecraft-QOL-Mods"
+    authors = "LunixiaLIVE"
+    displayURL = "https://github.com/LunixiaLIVE/expRepair"
 
 [[dependencies.exprepair]]
     modId = "neoforge"
